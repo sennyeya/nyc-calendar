@@ -1,0 +1,13 @@
+{
+  "name": "nyc-calendar",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "update": "tsx sources/lunatico.ts"
+  },
+  "dependencies": {
+    "cheerio": "1.1.2",
+    "luxon": "3.7.2",
+    "tsx": "4.20.6"
+  }
+}
