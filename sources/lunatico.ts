@@ -2,52 +2,110 @@ import { load } from 'cheerio';
 import { DateTime } from 'luxon';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
+import assert from 'node:assert/strict';
 
 const source = 'https://www.barlunatico.com/music/';
 const zone = 'America/New_York';
-const response = await fetch(source, {signal: AbortSignal.timeout(30000)});
-if (!response.ok) throw new Error('HTTP ' + response.status);
-const $ = load(await response.text());
 const escape = (s: string) => s.replace(/\\/g, '\\\\').replace(/\r?\n/g, '\\n').replace(/,/g, '\\,').replace(/;/g, '\\;');
 const stamp = (d: DateTime) => d.toUTC().toFormat("yyyyMMdd'T'HHmmss'Z'");
-const events = new Map<string,string[]>();
-const now = DateTime.now();
-$('article.eventlist-event, .eventlist-event').each((_, el) => {
-  const item = $(el);
-  const link = item.find('.eventlist-title a, a.eventlist-title-link').first();
-  const title = link.text().trim();
-  const href = link.attr('href');
-  if (!title || !href) return;
-  const url = new URL(href, source).href;
-  const date = item.find('.event-date, .eventlist-meta-date time').first();
-  const startEl = item.find('.event-time-localized-start, .event-time-12hr-start').first();
-  const endEl = item.find('.event-time-localized-end, .event-time-12hr-end').first();
-  const rawDate = date.attr('datetime') || date.text().trim();
-  let day = DateTime.fromISO(rawDate, {zone});
-  if (!day.isValid) day = DateTime.fromFormat(rawDate, 'MMMM d, yyyy', {zone, locale:'en-US'});
-  const parseTime = (s:string) => DateTime.fromFormat(s.replace(/\s+/g,' ').trim().replace(/(\d)(AM|PM)/i,'$1 $2').toUpperCase(),'h:mm a',{zone,locale:'en-US'});
-  const combine = (node: typeof startEl) => {
-    const iso = DateTime.fromISO(node.attr('datetime') || '', {zone});
-    if (iso.isValid && /T/.test(node.attr('datetime') || '')) return iso;
-    const t = parseTime(node.text());
-    return day.set({hour:t.hour,minute:t.minute,second:0,millisecond:0});
-  };
-  if (!day.isValid) throw new Error('Unrecognized date: '+title);
-  const start = combine(startEl);
-  let end = combine(endEl);
-  if (!start.isValid || !end.isValid) throw new Error('Unrecognized time: '+title);
-  if (end <= start) end = end.plus({days:1});
-  if (end < now) return;
-  const uid = createHash('sha256').update(url).digest('hex')+'@nyc-calendar';
-  const notes = item.find('.eventlist-description').text().match(/(?:TWO SETS|SUGGESTED DONATION)[^\n*]*/gi)?.join('\n') || '';
-  events.set(uid,['BEGIN:VEVENT','UID:'+uid,'DTSTAMP:'+stamp(now),'DTSTART:'+stamp(start),'DTEND:'+stamp(end),'SUMMARY:'+escape(title),'LOCATION:'+escape('LunÀtico, 486 Halsey St, Brooklyn, NY'),'DESCRIPTION:'+escape([notes,url].filter(Boolean).join('\n')),'URL:'+url,'TRANSP:TRANSPARENT','END:VEVENT']);
-});
-if (!events.size) throw new Error('No upcoming events parsed; refusing to publish an empty calendar');
-function fold(line:string) {
+
+function eventLinks(html: string, now: DateTime) {
+  const $ = load(html);
+  const links = new Map<string, string>();
+  $('a[href]').each((_, el) => {
+    const a = $(el);
+    let url: URL;
+    try { url = new URL(a.attr('href')!, source); } catch { return; }
+    if (url.origin !== new URL(source).origin) return;
+    const match = url.pathname.match(/^\/calendar\/(\d{4})\/(\d{1,2})\/(\d{1,2})\/[^/]+\/?$/);
+    if (!match) return;
+    const day = DateTime.fromObject({year:+match[1], month:+match[2], day:+match[3]}, {zone});
+    if (!day.isValid || day < now.setZone(zone).startOf('day').minus({days:1})) return;
+    url.search = ''; url.hash = ''; url.pathname = url.pathname.replace(/\/$/, '');
+    const title = a.text().trim();
+    if (!links.has(url.href)) links.set(url.href, '');
+    if (title && !/^(?:read more\b.*|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+\d{1,2}|previous|next)$/i.test(title))
+      links.set(url.href, title);
+  });
+  return links;
+}
+
+function calendarDetails(html: string, listingTitle: string) {
+  const $ = load(html);
+  for (const el of $('a[href]').toArray()) {
+    let url: URL;
+    try { url = new URL($(el).attr('href')!, source); } catch { continue; }
+    if (!/(^|\.)google\.com$/.test(url.hostname) || !url.pathname.includes('/calendar/')) continue;
+    const dates = url.searchParams.get('dates')?.split('/');
+    if (!dates || dates.length !== 2) continue;
+    const parse = (s: string) => DateTime.fromFormat(s, "yyyyMMdd'T'HHmmss'Z'", {zone:'UTC'});
+    const start = parse(dates[0]), end = parse(dates[1]);
+    if (!start.isValid || !end.isValid || end <= start) continue;
+    const title = listingTitle || load(url.searchParams.get('text') || '', {}, false).text().trim();
+    if (!title) continue;
+    const notes = $('body').text().match(/(?:TWO SETS|SUGGESTED DONATION)[^\n*]*/gi)?.join('\n') || '';
+    return {title, start, end, notes};
+  }
+  throw new Error('No valid Google Calendar event link');
+}
+
+async function fetchPage(url: string) {
+  let failure: unknown;
+  for (let attempt=1; attempt<=3; attempt++) {
+    try {
+      const response = await fetch(url, {signal:AbortSignal.timeout(30000), headers:{'User-Agent':'Mozilla/5.0 (compatible; nyc-calendar/1.0)', Accept:'text/html'}});
+      if (!response.ok) throw new Error('HTTP '+response.status);
+      return await response.text();
+    } catch (err) {
+      failure = err;
+      if (attempt < 3) await new Promise(resolve => setTimeout(resolve, 1000*attempt));
+    }
+  }
+  throw new Error('Could not fetch '+url, {cause:failure});
+}
+
+function fold(line: string) {
   let result='', count=0;
   for (const ch of line) { const n=Buffer.byteLength(ch); if(count+n>75){result+='\r\n ';count=1;} result+=ch;count+=n; }
   return result;
 }
-await mkdir('public/calendars',{recursive:true});
-await writeFile('public/calendars/lunatico.ics',['BEGIN:VCALENDAR','VERSION:2.0','PRODID:-//NYC Calendar//Lunatico//EN','CALSCALE:GREGORIAN','X-WR-CALNAME:LunÀtico',...Array.from(events.values()).flat(),'END:VCALENDAR'].map(fold).join('\r\n')+'\r\n');
-console.log('Published '+events.size+' events');
+
+async function main() {
+  const now = DateTime.now();
+  const links = eventLinks(await fetchPage(source), now);
+  console.log('Found '+links.size+' dated event links');
+  if (!links.size) throw new Error('No upcoming event links found; refusing to publish an empty calendar');
+  const events: string[][] = [];
+  for (const [url, listingTitle] of links) {
+    let details;
+    try { details = calendarDetails(await fetchPage(url), listingTitle); }
+    catch (err) { throw new Error('Unable to parse '+url+'; keeping previous calendar', {cause:err}); }
+    const {title,start,end,notes} = details;
+    if (end < now) continue;
+    const uid = createHash('sha256').update(url).digest('hex')+'@nyc-calendar';
+    events.push(['BEGIN:VEVENT','UID:'+uid,'DTSTAMP:'+stamp(now),'DTSTART:'+stamp(start),'DTEND:'+stamp(end),'SUMMARY:'+escape(title),'LOCATION:'+escape('LunÀtico, 486 Halsey St, Brooklyn, NY'),'DESCRIPTION:'+escape([notes,url].filter(Boolean).join('\n')),'URL:'+url,'TRANSP:TRANSPARENT','END:VEVENT']);
+    console.log(stamp(start)+' '+title);
+  }
+  if (!events.length) throw new Error('No upcoming events parsed; refusing to publish an empty calendar');
+  await mkdir('public/calendars',{recursive:true});
+  await writeFile('public/calendars/lunatico.ics',['BEGIN:VCALENDAR','VERSION:2.0','PRODID:-//NYC Calendar//Lunatico//EN','CALSCALE:GREGORIAN','X-WR-CALNAME:LunÀtico',...events.flat(),'END:VCALENDAR'].map(fold).join('\r\n')+'\r\n');
+  console.log('Published '+events.length+' events');
+}
+
+if (process.argv.includes('--test')) {
+  const now = DateTime.fromISO('2026-12-06T17:00:00',{zone});
+  const path = '/calendar/2026/12/6/eddie-barbash-amp-joe-saylor';
+  const links = eventLinks('<a href="'+path+'">Dec 6</a><a href="'+path+'">Eddie Barbash &amp; Joe Saylor</a><a href="'+path+'">Read more →</a><a href="/calendar/2026/11/1/past">Past</a>',now);
+  assert.equal(links.size,1);
+  assert.equal([...links.values()][0],'Eddie Barbash & Joe Saylor');
+  const details = calendarDetails('<a href="https://www.google.com/calendar/event?action=TEMPLATE&amp;dates=20261207T020000Z%2F20261207T043000Z&amp;text=Eddie+Barbash+%26amp%3B+Joe+Saylor">gCal</a>','');
+  assert.equal(details.title,'Eddie Barbash & Joe Saylor');
+  assert.equal(stamp(details.start),'20261207T020000Z');
+  assert.equal(stamp(details.end),'20261207T043000Z');
+  assert.equal(details.start.setZone(zone).hour,21);
+  assert.throws(()=>calendarDetails('<p>no calendar link</p>','Bad event'));
+  assert.equal(eventLinks('<p>no events</p>',now).size,0);
+  console.log('Parser regression tests passed');
+} else {
+  await main();
+}
