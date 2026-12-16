@@ -20,7 +20,9 @@ function eventLinks(html: string, now: DateTime) {
     const match = url.pathname.match(/^\/calendar\/(\d{4})\/(\d{1,2})\/(\d{1,2})\/[^/]+\/?$/);
     if (!match) return;
     const day = DateTime.fromObject({year:+match[1], month:+match[2], day:+match[3]}, {zone});
-    if (!day.isValid || day < now.setZone(zone).startOf('day').minus({days:1})) return;
+    // Squarespace can reuse an old date in the URL for a new performance.
+    // Filter on the real event timestamp from its Google Calendar link in main().
+    if (!day.isValid) return;
     url.search = ''; url.hash = ''; url.pathname = url.pathname.replace(/\/$/, '');
     const title = a.text().trim();
     if (!links.has(url.href)) links.set(url.href, '');
@@ -96,13 +98,18 @@ if (process.argv.includes('--test')) {
   const now = DateTime.fromISO('2026-12-06T17:00:00',{zone});
   const path = '/calendar/2026/12/6/eddie-barbash-amp-joe-saylor';
   const links = eventLinks('<a href="'+path+'">Dec 6</a><a href="'+path+'">Eddie Barbash &amp; Joe Saylor</a><a href="'+path+'">Read more →</a><a href="/calendar/2026/11/1/past">Past</a>',now);
-  assert.equal(links.size,1);
+  assert.equal(links.size,2); // A stale URL date does not establish the actual event date.
   assert.equal([...links.values()][0],'Eddie Barbash & Joe Saylor');
   const details = calendarDetails('<a href="https://www.google.com/calendar/event?action=TEMPLATE&amp;dates=20261207T020000Z%2F20261207T043000Z&amp;text=Eddie+Barbash+%26amp%3B+Joe+Saylor">gCal</a>','');
   assert.equal(details.title,'Eddie Barbash & Joe Saylor');
   assert.equal(stamp(details.start),'20261207T020000Z');
   assert.equal(stamp(details.end),'20261207T043000Z');
   assert.equal(details.start.setZone(zone).hour,21);
+  assert.equal(details.end.setZone(zone).toFormat('HH:mm'),'23:30');
+  const reused = eventLinks('<a href="/calendar/2024/9/16/malaya-sol">Malaya Sol</a>',now);
+  assert.equal(reused.size,1);
+  const overnight = calendarDetails('<a href="https://www.google.com/calendar/event?dates=20261207T030000Z%2F20261207T063000Z">gCal</a>','Late show');
+  assert.equal(overnight.end.setZone(zone).toFormat('yyyy-MM-dd HH:mm'),'2026-12-07 01:30');
   assert.throws(()=>calendarDetails('<p>no calendar link</p>','Bad event'));
   assert.equal(eventLinks('<p>no events</p>',now).size,0);
   console.log('Parser regression tests passed');
