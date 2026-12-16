@@ -44,9 +44,25 @@ function eligible(e:any) {
 }
 type Event = {key:string, venue:string, title:string, start:DateTime, end:DateTime|null, lines:string[]};
 function dateOf(s:any) {
-  if (!s) return null;
-  const d=DateTime.fromISO(String(s),{zone});
+  // A calendar date alone is not a time (Luxon would turn it into midnight).
+  if (typeof s !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(s)) return null;
+  const d=DateTime.fromISO(s,{zone});
   return d.isValid?d:null;
+}
+function eventEnd(e:any,start:DateTime) {
+  // ends_on is a date of a run, not evidence of a timed finish.
+  let end=dateOf(e.end);
+  if (!end && typeof e.end_time==='string' && /^\d{2}:\d{2}(?::\d{2})?$/.test(e.end_time)) {
+    const day=e.ends_on ?? start.setZone(zone).toISODate();
+    end=dateOf(day+'T'+e.end_time);
+    if (end && !e.ends_on && end<start) end=end.plus({days:1});
+  }
+  // Reject inverted, zero-length or implausibly long single-show ranges.
+  if (end && end>start && end.diff(start,'hours').hours<=24) return {end,estimated:false};
+  // Headliner v1 documents start, starts_on and ends_on but no timed end.
+  // Explicitly mark a planning estimate rather than letting clients invent a duration.
+  const music=/\bmusic\b/.test(norm(labels(e.types))) || !!norm(labels(e.genre));
+  return {end:start.plus({hours:music?2:1.5}),estimated:true};
 }
 function fromHeadliner(e:any,now:DateTime):Event|null {
   if(!eligible(e) || !e.id || !e.url) return null;
@@ -54,11 +70,11 @@ function fromHeadliner(e:any,now:DateTime):Event|null {
   const venue=String(v.name ?? '').trim();
   const start=dateOf(e.start) ?? (e.start_time ? dateOf(e.starts_on+'T'+e.start_time) : null);
   if (!title || !venue || !start || start<now || start>now.plus({days:60})) return null;
-  const end=dateOf(e.end) ?? (e.end_time ? dateOf((e.ends_on ?? e.starts_on)+'T'+e.end_time) : null);
+  const {end,estimated}=eventEnd(e,start);
   const address=typeof v.address==='string'?v.address:[v.address?.street ?? v.address?.street_address,v.address?.city,v.address?.state].filter(Boolean).join(', ');
   const url=new URL(e.url,'https://headliner.guide').href;
-  const notes=[labels(e.genre), e.price_text, 'Events provided by Headliner.guide: https://headliner.guide/new-york',url].filter(Boolean).join('\n');
-  return {key:'headliner:'+e.id,venue,title,start,end,lines:['BEGIN:VEVENT','UID:'+uid('headliner:'+e.id),'DTSTAMP:'+stamp(now),'DTSTART:'+stamp(start),...(end && end>start?['DTEND:'+stamp(end)]:[]),'SUMMARY:'+text(title),'LOCATION:'+text([venue,address].filter(Boolean).join(', ')),'DESCRIPTION:'+text(notes),'URL:'+url,'TRANSP:TRANSPARENT','END:VEVENT']};
+  const notes=[estimated?'End time is estimated; the source does not publish a reliable finish time. Check the venue for actual timing.':'', labels(e.genre), e.price_text, 'Events provided by Headliner.guide: https://headliner.guide/new-york',url].filter(Boolean).join('\n');
+  return {key:'headliner:'+e.id,venue,title,start,end,lines:['BEGIN:VEVENT','UID:'+uid('headliner:'+e.id),'DTSTAMP:'+stamp(now),'DTSTART:'+stamp(start),'DTEND:'+stamp(end),'SUMMARY:'+text(title+(estimated?' (end est.)':'')),'LOCATION:'+text([venue,address].filter(Boolean).join(', ')),'DESCRIPTION:'+text(notes),'URL:'+url,'TRANSP:TRANSPARENT','END:VEVENT']};
 }
 function fromLunatico(ics:string):Event[] {
   const unfolded=ics.replace(/\r?\n[ \t]/g,'');
@@ -122,5 +138,19 @@ if(process.argv.includes('--test')){
   assert.equal(fromHeadliner({...row,status:'cancelled'},now),null);
   assert.ok(fromHeadliner({...row,genre:null,types:['Arts & Culture'],title:'Poetry reading'},now));
   assert.equal(merge([fromHeadliner(row,now)!,fromHeadliner(row,now)!]).length,1);
+  const sample=fromHeadliner(row,now)!;
+  assert.equal(sample.end!.diff(sample.start,'hours').hours,2);
+  assert.ok(sample.lines.some(l=>l.startsWith('DTEND:')));
+  assert.ok(sample.lines.some(l=>l.includes('end est.')));
+  const exact=fromHeadliner({...row,end:'2026-12-13T23:30:00-05:00'},now)!;
+  assert.equal(exact.end!.diff(exact.start,'hours').hours,3.5);
+  assert.ok(!exact.lines.some(l=>l.includes('end est.')));
+  const dateOnly=fromHeadliner({...row,end:'2026-12-15',ends_on:'2026-12-15'},now)!;
+  assert.equal(dateOnly.end!.diff(dateOnly.start,'hours').hours,2);
+  const overnight=fromHeadliner({...row,start:'2026-12-13T22:00:00-05:00',end_time:'01:30'},now)!;
+  assert.equal(overnight.end!.diff(overnight.start,'hours').hours,3.5);
+  const utc=fromHeadliner({...row,end:'2026-12-14T04:00:00Z'},now)!;
+  assert.equal(utc.end!.diff(utc.start,'hours').hours,3);
+  assert.equal(fromHeadliner({...row,start:'2026-12-13'},now),null);
   console.log('Local calendar regression tests passed');
 }else await main();
